@@ -38,6 +38,7 @@
 // POSSIBILITY OF SUCH DAMAGE.
 
 #include <math.h>
+#include <limits>
 #include <vector>
 #include <nav_msgs/Odometry.h>
 #include <nav_msgs/Path.h>
@@ -61,6 +62,7 @@
 #include <tf/transform_datatypes.h>
 #include <tf/transform_broadcaster.h>
 #include <Eigen/Core>
+#include <Eigen/Eigenvalues>
 #include <ceres/ceres.h>
 #include <mutex>
 #include <queue>
@@ -139,6 +141,12 @@ double grav_residual;
 
 bool is_first_scan = true, undistortion = false, lidar_pushed = false, EKF_init_flag = false, pcd_save_en = false;
 double LASER_POINT_COV = 0.001, VELOCITY_COV = 0.05, gravity_COV = 0.01;
+int smoke_local_plane_k = 20;
+double smoke_e_low = 0.02, smoke_e_high = 0.10;
+double smoke_max_lidar_cov = 0.05, smoke_map_e_threshold = 0.05;
+std::vector<double> local_plane_error;
+std::vector<double> adaptive_lidar_cov;
+std::vector<bool> local_plane_valid;
 int init_imu_num = 1, feats_num = 0, scan_num = 0;
 double first_lidar_time = 0, last_imu_time = -1.0, last_radar_time = 0, last_lidar_time = 0, lidar_end_time = 0, lidar_mean_time = 0;
 double gyr_noise = 0.1, gyr_bias_noise = 0.0001, acc_noise = 0.1, acc_bias_noise = 0.0001;
@@ -201,6 +209,71 @@ int NUM_MAX_ITERATIONS = 0;
 pcl::PointCloud<PointType>::Ptr laserCloudOri(new pcl::PointCloud<PointType>());
 pcl::PointCloud<PointType>::Ptr coeffSel(new pcl::PointCloud<PointType>());
 std::vector<double> lidar_weight;
+
+double adaptiveLidarVariance(double error)
+{
+	if (error <= smoke_e_low) return LASER_POINT_COV;
+	if (error >= smoke_e_high) return smoke_max_lidar_cov;
+	const double ratio = (error - smoke_e_low) / (smoke_e_high - smoke_e_low);
+	return LASER_POINT_COV + ratio * (smoke_max_lidar_cov - LASER_POINT_COV);
+}
+
+void evaluateCurrentFramePlaneQuality()
+{
+	const size_t point_count = featsDownBody->size();
+	local_plane_error.assign(point_count, std::numeric_limits<double>::infinity());
+	adaptive_lidar_cov.assign(point_count, smoke_max_lidar_cov);
+	local_plane_valid.assign(point_count, false);
+	if (point_count <= static_cast<size_t>(smoke_local_plane_k)) return;
+
+	pcl::KdTreeFLANN<PointType> frame_tree;
+	frame_tree.setInputCloud(featsDownBody);
+	std::vector<int> indices(smoke_local_plane_k + 1);
+	std::vector<float> squared_distances(smoke_local_plane_k + 1);
+
+	for (size_t i = 0; i < point_count; ++i) {
+		if (frame_tree.nearestKSearch(featsDownBody->points[i], smoke_local_plane_k + 1,
+									 indices, squared_distances) <= 0) continue;
+
+		std::vector<Eigen::Vector3d> neighbors;
+		neighbors.reserve(smoke_local_plane_k);
+		for (int index : indices) {
+			if (index < 0 || static_cast<size_t>(index) == i) continue;
+			const PointType &point = featsDownBody->points[index];
+			Eigen::Vector3d xyz(point.x, point.y, point.z);
+			if (xyz.allFinite()) neighbors.push_back(xyz);
+			if (neighbors.size() == static_cast<size_t>(smoke_local_plane_k)) break;
+		}
+		if (neighbors.size() != static_cast<size_t>(smoke_local_plane_k)) continue;
+
+		Eigen::Vector3d centroid = Eigen::Vector3d::Zero();
+		for (const auto &neighbor : neighbors) centroid += neighbor;
+		centroid /= static_cast<double>(neighbors.size());
+
+		Eigen::Matrix3d covariance = Eigen::Matrix3d::Zero();
+		for (const auto &neighbor : neighbors) {
+			const Eigen::Vector3d centered = neighbor - centroid;
+			covariance.noalias() += centered * centered.transpose();
+		}
+		covariance /= static_cast<double>(neighbors.size());
+		Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> solver(covariance);
+		if (solver.info() != Eigen::Success || !solver.eigenvalues().allFinite() ||
+			solver.eigenvalues()(1) <= 1e-8) continue;
+
+		const Eigen::Vector3d normal = solver.eigenvectors().col(0);
+		double squared_error = 0.0;
+		for (const auto &neighbor : neighbors) {
+			const double residual = normal.dot(neighbor - centroid);
+			squared_error += residual * residual;
+		}
+		const double error = std::sqrt(squared_error / neighbors.size());
+		if (!std::isfinite(error)) continue;
+
+		local_plane_error[i] = error;
+		adaptive_lidar_cov[i] = adaptiveLidarVariance(error);
+		local_plane_valid[i] = true;
+	}
+}
 
 void pub_func(pcl::PointCloud<pcl::PointXYZI>::Ptr &pl, ros::Publisher pub, const ros::Time &ct)
 {
@@ -805,6 +878,8 @@ void map_incremental()
     PointNoNeedDownsample.reserve(feats_down_size);
     for (int i = 0; i < feats_down_size; i++)
     {
+		if (i >= static_cast<int>(local_plane_valid.size()) || !local_plane_valid[i] ||
+			local_plane_error[i] > smoke_map_e_threshold) continue;
         /* transform to world frame */
         pointAssociateToMap(&(featsDownBody->points[i]), &(featsDownWorld->points[i]));
         /* decide if need add to map */
@@ -880,6 +955,7 @@ void processIESKF(bool gravity_update=false, bool vel_update = true)
 		if(!gravity_update){
 			laserCloudOri->clear();
 			coeffSel->clear();
+			lidar_weight.clear();
 			/** closest surface search and residual computation **/
 			#ifdef MP_EN
 				omp_set_num_threads(MP_PROC_NUM);
@@ -887,6 +963,10 @@ void processIESKF(bool gravity_update=false, bool vel_update = true)
 			#endif
 
 			for (int i = 0; i < feats_down_size; i++) {
+				if (i >= static_cast<int>(local_plane_valid.size()) || !local_plane_valid[i]) {
+					point_selected_surf[i] = false;
+					continue;
+				}
 				PointType &pointOri_tmpt = featsDownBody->points[i];
 				PointType &pointSel_tmpt = featsDownWorld->points[i];
 				double ori_pt_dist = sqrt(pointOri_tmpt.x * pointOri_tmpt.x + pointOri_tmpt.y * pointOri_tmpt.y +
@@ -960,7 +1040,7 @@ void processIESKF(bool gravity_update=false, bool vel_update = true)
 				if (point_selected_surf[i]) {
 					laserCloudOri->push_back(featsDownBody->points[i]);
 					coeffSel->push_back(norm_vec->points[i]);
-					lidar_weight.push_back(LASER_POINT_COV);
+					lidar_weight.push_back(adaptive_lidar_cov[i]);
 					effct_feat_num ++;
 				}
 			}
@@ -974,12 +1054,6 @@ void processIESKF(bool gravity_update=false, bool vel_update = true)
 			
 			second_dim = radarCloudBody->points.size()/3;			
 			if(!vel_update) second_dim = 0;
-
-			/*radar data is poor*/
-			if(abs((lio_state.rot_end.transpose()*(lio_state.vel_end)).x() - current_radar_vel.x())>0.5 ||
-			   abs((lio_state.rot_end.transpose()*(lio_state.vel_end)).y() - current_radar_vel.y())>0.5 ||
-			   abs((lio_state.rot_end.transpose()*(lio_state.vel_end)).z() - current_radar_vel.z())>0.5 )
-				second_dim = 0;
 
 			h_size = effct_feat_num + second_dim;
 
@@ -1469,6 +1543,29 @@ int main(int argc, char **argv)
 	nh.param<double>("cov/LASER_POINT_COV", LASER_POINT_COV, 0.001);
 	nh.param<double>("cov/GRAVITY_COV", gravity_COV, 0.01);
 	nh.param<double>("cov/VELOCITY_COV", VELOCITY_COV, 0.05);
+	nh.param<int>("smoke_adaptive/local_plane_k", smoke_local_plane_k, 20);
+	nh.param<double>("smoke_adaptive/e_low", smoke_e_low, 0.02);
+	nh.param<double>("smoke_adaptive/e_high", smoke_e_high, 0.10);
+	nh.param<double>("smoke_adaptive/max_lidar_cov", smoke_max_lidar_cov, 0.05);
+	nh.param<double>("smoke_adaptive/map_e_threshold", smoke_map_e_threshold, 0.05);
+	if (smoke_local_plane_k < 3) {
+		ROS_WARN("smoke_adaptive/local_plane_k must be at least 3; using 20");
+		smoke_local_plane_k = 20;
+	}
+	if (!(smoke_e_high > smoke_e_low) || smoke_e_low < 0.0 ||
+		!std::isfinite(smoke_e_low) || !std::isfinite(smoke_e_high)) {
+		ROS_WARN("Invalid smoke-adaptive error thresholds; using e_low=0.02, e_high=0.10");
+		smoke_e_low = 0.02;
+		smoke_e_high = 0.10;
+	}
+	if (!(smoke_max_lidar_cov >= LASER_POINT_COV) || !std::isfinite(smoke_max_lidar_cov)) {
+		ROS_WARN("smoke_adaptive/max_lidar_cov must be finite and >= LASER_POINT_COV; using 100x base covariance");
+		smoke_max_lidar_cov = 100.0 * LASER_POINT_COV;
+	}
+	if (smoke_map_e_threshold < 0.0 || !std::isfinite(smoke_map_e_threshold)) {
+		ROS_WARN("Invalid smoke-adaptive map threshold; using 0.05");
+		smoke_map_e_threshold = 0.05;
+	}
 
 	nh.param<std::string>("threshold/downsample_method", downsample_method, "VOXELGRID");
     nh.param<double>("threshold/downsample_resolution", downsample_resolution, 0.1);
@@ -1720,6 +1817,7 @@ int main(int argc, char **argv)
 				}
 				continue;
 			}
+			evaluateCurrentFramePlaneQuality();
 			int featsFromMapNum = ikdtreeSurf.validnum();
 
 			featsDownWorld->resize(feats_down_size);
@@ -1743,8 +1841,8 @@ int main(int argc, char **argv)
 			double norm_a = a.norm();
 			double norm_b = b.norm();
 			
-			// 如果IESKF更新后的速度与IMU传播得到的预测速度之间的夹角大于2度，则只使用lidar重新进行IESKF更新
-			// 若重新IESKF更新后的速度与IMU传播得到的预测速度之间的夹角仍然大于2度，则直接使用radar估计的自车速度
+			// If the joint update deviates strongly from the IMU prediction, retry from the prediction
+			// while retaining Radar observations that pass their existing quality checks.
 			if(v_r.norm() >3){
 				double dot_product = a.dot(b);
 				double cosine_theta = dot_product / (norm_a * norm_b);
@@ -1755,18 +1853,9 @@ int main(int argc, char **argv)
 				double angle_radians = std::acos(cosine_theta);
 
 				double angle_degrees = angle_radians * (180.0 / M_PI);
-				if (angle_degrees>2){ /*Radar Velocity sometimes fails due to dynamic environment or lidar fail*/
+				if (angle_degrees>2){
 					lio_state = propagate_state;
-					LASER_POINT_COV = LASER_POINT_COV / 10;
-					processIESKF(false, false);
-					Eigen::Vector3d c = lio_state.vel_end;
-					cosine_theta = a.dot(c) / (norm_a * c.norm());
-					if (cosine_theta > 1.0) cosine_theta = 1.0;
-					else if (cosine_theta < -1.0) cosine_theta = -1.0;
-					angle_radians = std::acos(cosine_theta);
-					angle_degrees = angle_radians * (180.0 / M_PI);
-					if(angle_degrees>2) lio_state.vel_end =  propagate_state.rot_end*(R_ri.transpose()*v_r-skew(pImu_->get_angvel())*p_i_ir); //lidar fail due to few features
-					LASER_POINT_COV = LASER_POINT_COV * 10;
+					processIESKF(false, true);
 					ROS_WARN("Angle Refine! \n");
 				}
 				

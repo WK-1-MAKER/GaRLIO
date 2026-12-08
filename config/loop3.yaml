@@ -24,6 +24,13 @@ cov :
     LASER_POINT_COV : 0.005
     VELOCITY_COV : 0.002 
     GRAVITY_COV : 0.0001
+
+smoke_adaptive:
+    local_plane_k: 20
+    e_low: 0.02                 # meters; tune with normal-scene data
+    e_high: 0.10                # meters; tune with normal and smoke data
+    max_lidar_cov: 0.05
+    map_e_threshold: 0.05       # meters; independent from filter weighting
     
 
     
