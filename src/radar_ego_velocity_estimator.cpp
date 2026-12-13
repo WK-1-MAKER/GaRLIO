@@ -129,7 +129,7 @@ bool RadarEgoVelocityEstimator::estimate(const sensor_msgs::PointCloud2& radar_s
         {
           std::vector<uint> inlier_idx_best;
           std::vector<uint> outlier_idx_best;
-          success = solve3DFullRansac(radar_data, v_r, sigma_v_r, inlier_idx_best, outlier_idx_best, inlier_thresh);
+          success = solve3DFullRansac(radar_data, v_r, sigma_v_r, inlier_idx_best, outlier_idx_best, inlier_thresh, radar_scan_msg.header.stamp);
           // Insert inlier points to the cloud
           for (const auto& idx : inlier_idx_best)
             radar_scan_inlier->push_back(toRadarPointCloudType(valid_targets.at(idx), idx_));
@@ -175,7 +175,8 @@ bool RadarEgoVelocityEstimator::solve3DFullRansac(const Matrix& radar_data,
                                                   Vector3& sigma_v_r,
                                                   std::vector<uint>& inlier_idx_best,
                                                   std::vector<uint>& outlier_idx_best,
-                                                  float inlier_thresh)
+                                                  float inlier_thresh,
+                                                  const ros::Time& stamp)
 {
 
   Matrix H_all(radar_data.rows(), 3);
@@ -187,8 +188,10 @@ bool RadarEgoVelocityEstimator::solve3DFullRansac(const Matrix& radar_data,
   std::vector<uint> idx(radar_data.rows());
   for (uint k = 0; k < radar_data.rows(); ++k) idx[k] = k;
 
-  std::random_device rd;
-  std::mt19937 g(rd());
+  // Reproduce this frame's samples independently of process state or earlier frames.
+  // Keep both integer timestamp fields; floating-point seconds would lose precision.
+  std::seed_seq seed{stamp.sec, stamp.nsec};
+  std::mt19937 g(seed);
   
   if (radar_data.rows() >= config_.N_ransac_points)
   {

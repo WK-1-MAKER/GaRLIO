@@ -84,3 +84,12 @@ add_executable(lidarMapping src/lidarMapping.cpp
                             include/ikd-Tree/ikd_Tree.cpp)
 add_dependencies(lidarMapping ${catkin_EXPORTED_TARGETS})
 target_link_libraries(lidarMapping ${catkin_LIBRARIES} ${PCL_LIBRARIES} ${CERES_LIBRARIES})
+
+if(CATKIN_ENABLE_TESTING)
+  catkin_add_gtest(radar_velocity_repeatability_test
+    tests/radar_velocity_repeatability_test.cpp
+    src/radar_ego_velocity_estimator.cpp)
+  if(TARGET radar_velocity_repeatability_test)
+    target_link_libraries(radar_velocity_repeatability_test ${catkin_LIBRARIES} ${PCL_LIBRARIES})
+  endif()
+endif()
