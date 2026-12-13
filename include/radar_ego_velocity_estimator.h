@@ -121,7 +121,7 @@ private:
    * @returns true if estimation successful
    */
   bool
-  solve3DFullRansac(const Matrix& radar_data, Vector3& v_r, Vector3& sigma_v_r, std::vector<uint>& inlier_idx_best, std::vector<uint>& outlier_idx_best, float inlier_thresh);
+  solve3DFullRansac(const Matrix& radar_data, Vector3& v_r, Vector3& sigma_v_r, std::vector<uint>& inlier_idx_best, std::vector<uint>& outlier_idx_best, float inlier_thresh, const ros::Time& stamp);
   
 
   /**

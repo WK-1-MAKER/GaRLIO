@@ -922,7 +922,8 @@ void processIESKF(bool gravity_update=false, bool vel_update = true)
 {
 	/*** ICP and iterated Kalman filter update ***/
 	std::vector<double> res_last(feats_down_size, 1000.0); // initial   
-	std::vector<bool> point_selected_surf(feats_down_size, true);
+	// Store flags in separate bytes so parallel writes do not share packed bits.
+	std::vector<unsigned char> point_selected_surf(feats_down_size, true);
 	pcl::PointCloud<PointType>::Ptr norm_vec(new pcl::PointCloud<PointType>(*featsDownBody));
 	Eigen::MatrixXd R_ri = T_r2i.block<3, 3>(0, 0);
 	Eigen::Vector3d p_r_ri = T_r2i.block<3, 1>(0, 3);
@@ -939,7 +940,6 @@ void processIESKF(bool gravity_update=false, bool vel_update = true)
     double angle = std::acos((trace - 1.0) / 2.0);
 	int rematch_num = 0;
 	EKF_converged_flag = true;
-	double max_pt_range = 0.0;
 	int h_size = 0;
 	int h_size_init = 0 ;
 	int second_dim = 0 ;
@@ -971,7 +971,6 @@ void processIESKF(bool gravity_update=false, bool vel_update = true)
 				PointType &pointSel_tmpt = featsDownWorld->points[i];
 				double ori_pt_dist = sqrt(pointOri_tmpt.x * pointOri_tmpt.x + pointOri_tmpt.y * pointOri_tmpt.y +
 										pointOri_tmpt.z * pointOri_tmpt.z);
-				max_pt_range = std::max(max_pt_range, ori_pt_dist);
 
 				/* transform to world frame */
 				pointAssociateToMap(&pointOri_tmpt, &pointSel_tmpt);
