@@ -31,8 +31,14 @@ smoke_adaptive:
     e_high: 0.10                # meters; tune with normal and smoke data
     max_lidar_cov: 0.05
     map_e_threshold: 0.05       # meters; independent from filter weighting
-    
-    
+
+statistics:
+    enabled: false
+    output_dir: ""  # empty uses <traj_save_path>/statistics
+    bin_width: 0.001       # m for LiDAR, m/s for radar
+    histogram_max: 0.5     # same numeric limit in each metric's unit
+    flush_every_frames: 50
+
 preprocess:
     lidar_type: 1          
     radar_type : 1

@@ -80,12 +80,16 @@ add_dependencies(cloudProcess ${catkin_EXPORTED_TARGETS})
 target_link_libraries(cloudProcess ${catkin_LIBRARIES} ${PCL_LIBRARIES})
 
 add_executable(lidarMapping src/lidarMapping.cpp
+                            src/plane_error_statistics.cpp
                             src/radar_ego_velocity_estimator.cpp
                             include/ikd-Tree/ikd_Tree.cpp)
 add_dependencies(lidarMapping ${catkin_EXPORTED_TARGETS})
 target_link_libraries(lidarMapping ${catkin_LIBRARIES} ${PCL_LIBRARIES} ${CERES_LIBRARIES})
 
 if(CATKIN_ENABLE_TESTING)
+  catkin_add_gtest(plane_error_statistics_test
+    tests/plane_error_statistics_test.cpp
+    src/plane_error_statistics.cpp)
   catkin_add_gtest(radar_velocity_repeatability_test
     tests/radar_velocity_repeatability_test.cpp
     src/radar_ego_velocity_estimator.cpp)

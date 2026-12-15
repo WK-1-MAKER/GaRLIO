@@ -88,6 +88,7 @@
 #include "lidarFactor.hpp"
 #include "imuProcess.hpp"
 #include "tools/timer.hpp"
+#include "plane_error_statistics.h"
 #include "filter_state.hpp"
 #include "ikd-Tree/ikd_Tree.h"
 #include "radar_ego_velocity_estimator.h"
@@ -918,7 +919,8 @@ void map_incremental()
     ikdtreeSurf.Add_Points(PointNoNeedDownsample, false); 
 }
 
-void processIESKF(bool gravity_update=false, bool vel_update = true) 
+void processIESKF(bool gravity_update=false, bool vel_update = true,
+                  garlio::FusionResidualFrame* residual_frame = nullptr)
 {
 	/*** ICP and iterated Kalman filter update ***/
 	std::vector<double> res_last(feats_down_size, 1000.0); // initial   
@@ -953,6 +955,10 @@ void processIESKF(bool gravity_update=false, bool vel_update = true)
 	for (int iterCount = 0; iterCount < NUM_MAX_ITERATIONS; iterCount++) {
 
 		if(!gravity_update){
+			auto* residuals = iterCount == 0 ? residual_frame : nullptr;
+			const double missing = std::numeric_limits<double>::quiet_NaN();
+			std::vector<double> lidar_residuals;
+			if (residuals) lidar_residuals.assign(feats_down_size, missing);
 			laserCloudOri->clear();
 			coeffSel->clear();
 			lidar_weight.clear();
@@ -1017,6 +1023,8 @@ void processIESKF(bool gravity_update=false, bool vel_update = true)
 					//loss fuction
 					//calculate distance from point to plane
 					double pd = norm.x() * pointSel_tmpt.x + norm.y() * pointSel_tmpt.y + norm.z() * pointSel_tmpt.z + negative_OA_dot_norm;
+					// Each OpenMP iteration writes only its own point index.
+					if (residuals) lidar_residuals[i] = pd;
 					double s = 1 - 0.9 * fabs(pd) / sqrt(ori_pt_dist);
 
 					if (s > 0.9) { 
@@ -1036,16 +1044,21 @@ void processIESKF(bool gravity_update=false, bool vel_update = true)
 			effct_feat_num = 0;
 
 			for (int i = 0; i < feats_down_size; i++) {
+				if (residuals && std::isfinite(lidar_residuals[i])) {
+					residuals->lidar_match.candidates.push_back(lidar_residuals[i]);
+				}
 				if (point_selected_surf[i]) {
 					laserCloudOri->push_back(featsDownBody->points[i]);
 					coeffSel->push_back(norm_vec->points[i]);
 					lidar_weight.push_back(adaptive_lidar_cov[i]);
+					if (residuals) residuals->lidar_match.used.push_back(lidar_residuals[i]);
 					effct_feat_num ++;
 				}
 			}
 			
 			if (effct_feat_num < 50) {
 				effct_feat_num = 0;
+				if (residuals) residuals->lidar_match.used.clear();
 				// continue;
 			} 
 			
@@ -1095,12 +1108,23 @@ void processIESKF(bool gravity_update=false, bool vel_update = true)
 			Eigen::VectorXd vel_residual(radarCloudBody->points.size());
 			std::vector<int> indices(radarCloudBody->points.size());
 			vel_cov= std::vector<double>(second_dim, VELOCITY_COV);
+			if (residuals) {
+				residuals->radar_fit.candidates.reserve(radarCloudBody->size());
+				residuals->radar_prediction.candidates.reserve(radarCloudBody->size());
+			}
 			for(int i =0; i<radarCloudBody->points.size(); i++){
 				const RadarPointCloudType &laser_p  = radarCloudBody->points[i];
 				V3D point_this(laser_p.x, laser_p.y, laser_p.z);
 				double norm_p = point_this.norm();
 
-				vel_residual(i) = std::fabs(-((point_this.transpose()*v_r).value() / norm_p + radarCloudBody->points[i].doppler))*exp(10*angle);
+				const double doppler = radarCloudBody->points[i].doppler;
+				const double fit = -((point_this.transpose()*v_r).value() / norm_p + doppler);
+				vel_residual(i) = std::fabs(fit)*exp(10*angle);
+				if (residuals) {
+					residuals->radar_fit.candidates.push_back(residuals->radar_fit_valid ? fit : missing);
+					residuals->radar_prediction.candidates.push_back(
+						-((point_this.transpose()*vel_r_r2g).value() / norm_p + doppler));
+				}
 				indices[i] = i;
 			}
 
@@ -1131,7 +1155,12 @@ void processIESKF(bool gravity_update=false, bool vel_update = true)
 				H_x.block<1, 3>(i + effct_feat_num, 12) = point_this.transpose()*R_ri*lio_state.rot_end.transpose()/norm_p;
 				H_x.block<1, 3>(i + effct_feat_num, 15) = point_this.transpose()*R_ri*skew(p_i_ir)/norm_p;
 
-				meas_vec(i + effct_feat_num) = (-((point_this.transpose()*vel_r_r2g).value() / norm_p + radarCloudBody->points[idx].doppler))/vel_cov[i];
+				const double prediction = -((point_this.transpose()*vel_r_r2g).value() / norm_p + radarCloudBody->points[idx].doppler);
+				meas_vec(i + effct_feat_num) = prediction / vel_cov[i];
+				if (residuals) {
+					residuals->radar_fit.used.push_back(residuals->radar_fit.candidates[idx]);
+					residuals->radar_prediction.used.push_back(prediction);
+				}
 			}
 		}
 		else{ //Gravity residual
@@ -1209,6 +1238,9 @@ void processIESKF(bool gravity_update=false, bool vel_update = true)
 		dx = J * dx;
 		lio_state.P_ = J * lio_state.P_ * J.transpose();
 
+		// Only the first joint linearization starts at the shared propagated prior.
+		const bool attribute = residual_frame && !gravity_update && iterCount == 0;
+		Eigen::VectorXd lidar_delta, radar_delta;
 		if (h_size < StateGroup::DIM_OF_STATE_DOF_) {
 			Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic> H_cur = 
 					Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic>::Zero(h_size, StateGroup::DIM_OF_STATE_DOF_);
@@ -1241,6 +1273,14 @@ void processIESKF(bool gravity_update=false, bool vel_update = true)
 
 			Eigen::Matrix<double, StateGroup::DIM_OF_STATE_DOF_, StateGroup::DIM_OF_STATE_DOF_> P_temp = lio_state.P_.inverse();
 
+			if (attribute && effct_feat_num && second_dim) {
+				// Radar innovations already contain 1/vel_cov. LiDAR innovations do not.
+				Eigen::VectorXd lidar_innovation = meas_vec.head(effct_feat_num);
+				for (int i = 0; i < effct_feat_num; ++i) lidar_innovation[i] /= lidar_weight[i];
+				lidar_delta = garlio::maskedUpdate(P_temp, H_x.topRows(effct_feat_num), H_upper, lidar_innovation);
+				radar_delta = garlio::maskedUpdate(P_temp, H_x.bottomRows(second_dim), H_lower, meas_vec.tail(second_dim));
+			}
+
 			P_temp.block<18, 18>(0, 0) += H_T_H; // H^T R^-1 H + P^-1
 			Eigen::Matrix<double, StateGroup::DIM_OF_STATE_DOF_, StateGroup::DIM_OF_STATE_DOF_> P_inv = P_temp.inverse(); //(H^T R^-1 H + P^-1)^-1
 
@@ -1265,6 +1305,23 @@ void processIESKF(bool gravity_update=false, bool vel_update = true)
 				Eigen::Matrix<double, StateGroup::DIM_OF_STATE_DOF_, StateGroup::DIM_OF_STATE_DOF_>::Identity()) * dx;
 		S2 grav_before = lio_state.grav;
 		lio_state.box_plus(dx_new);
+		if (attribute) {
+			// With just one active sensor its update is the actual joint result.
+			// Apply box_plus to copies so rotation of the prior XYZ is included.
+			StateGroup lidar_only = propagate_state;
+			StateGroup radar_only = propagate_state;
+			if (effct_feat_num && second_dim) {
+				lidar_only.box_plus(lidar_delta);
+				radar_only.box_plus(radar_delta);
+			} else if (effct_feat_num) {
+				lidar_only = lio_state;
+			} else if (second_dim) {
+				radar_only = lio_state;
+			}
+			residual_frame->attribution = garlio::poseAttribution(
+				lio_state.pos_end, lio_state.rot_end, lidar_only.pos_end, lidar_only.rot_end,
+				radar_only.pos_end, radar_only.rot_end);
+		}
 		EKF_converged_flag = true;
 		for (int i = 0; i < StateGroup::DIM_OF_STATE_DOF_; i++) {
 			if (std::fabs(dx_new[i]) > 0.001) {
@@ -1583,6 +1640,35 @@ int main(int argc, char **argv)
 	std::ofstream fout(result_path, std::ios::out);
 	fout.close();
 
+	bool statistics_enabled = false;
+	nh.param<bool>("statistics/enabled", statistics_enabled, false);
+	std::unique_ptr<garlio::MappingStatsWriter> statistics;
+	if (statistics_enabled) {
+		garlio::PlaneErrorStatsConfig stats_config;
+		stats_config.e_low = smoke_e_low;
+		stats_config.e_high = smoke_e_high;
+		stats_config.map_threshold = smoke_map_e_threshold;
+		nh.param<double>("statistics/bin_width", stats_config.bin_width, 0.001);
+		nh.param<double>("statistics/histogram_max", stats_config.histogram_max, 0.5);
+		nh.param<int>("statistics/flush_every_frames", stats_config.flush_every_frames, 50);
+		std::string stats_root;
+		nh.param<std::string>("statistics/output_dir", stats_root, "");
+		if (stats_root.empty()) stats_root = traj_save_path + "/statistics";
+		try {
+			statistics.reset(new garlio::MappingStatsWriter(stats_root, stats_config, {
+				{"local_plane_k", std::to_string(smoke_local_plane_k)},
+				{"filter_size_surf_m", std::to_string(filter_size_surf)},
+				{"filter_size_map_m", std::to_string(filter_size_map)},
+				{"base_lidar_cov", std::to_string(LASER_POINT_COV)},
+				{"max_lidar_cov", std::to_string(smoke_max_lidar_cov)},
+				{"frame_timestamp_source", "synchronized_radar_pcl_header_microsecond_precision"}
+			}));
+			ROS_INFO_STREAM("Mapping statistics: " << statistics->directory().string());
+		} catch (const std::exception& error) {
+			ROS_ERROR_STREAM("Mapping statistics disabled: " << error.what());
+		}
+	}
+
 	downSizeFilterSurf.setLeafSize(filter_size_surf, filter_size_surf, filter_size_surf);
 	initializeParams();
 
@@ -1624,7 +1710,8 @@ int main(int argc, char **argv)
 		if (sync_messages(Measures)) {
 			pcl::toROSMsg(*(Measures.radar), pc2_raw_msg);
 			sensor_msgs::PointCloud2 inlier_radar_msg, outlier_radar_msg;
-			estimator.estimate(pc2_raw_msg, v_r, sigma_v_r, inlier_radar_msg, outlier_radar_msg);
+			const bool radar_fit_valid =
+				estimator.estimate(pc2_raw_msg, v_r, sigma_v_r, inlier_radar_msg, outlier_radar_msg);
 			// lio_state.rot_end是每帧末尾imu在世界坐标系下的旋转矩阵
 			last_rot = lio_state.rot_end;
 			if (is_first_scan) {
@@ -1834,7 +1921,19 @@ int main(int argc, char **argv)
 
 			/*** two stage iterated state estimation ***/
 			Eigen::Vector3d a = propagate_state.vel_end; //当前时刻经IMU传播得到的预测速度
-			processIESKF(); 
+			garlio::FusionResidualFrame residual_frame;
+			residual_frame.radar_fit_valid = radar_fit_valid;
+			processIESKF(false, true, statistics ? &residual_frame : nullptr);
+			if (statistics) {
+				try {
+					const auto stamp_us = Measures.radar->header.stamp;
+					statistics->addFrame(stamp_us / 1000000, (stamp_us % 1000000) * 1000,
+					                     local_plane_error, residual_frame);
+				} catch (const std::exception& error) {
+					ROS_ERROR_STREAM("Mapping statistics disabled after write failure: " << error.what());
+					statistics.reset();
+				}
+			}
 			Eigen::Vector3d b = lio_state.vel_end; 
 			
 			double norm_a = a.norm();
@@ -1913,6 +2012,15 @@ int main(int argc, char **argv)
 		}
 
 		loop_rate.sleep();
+	}
+
+	if (statistics) {
+		try {
+			statistics->finish();
+			ROS_INFO_STREAM("Mapping statistics complete: " << statistics->directory().string());
+		} catch (const std::exception& error) {
+			ROS_ERROR_STREAM("Could not finalize mapping statistics: " << error.what());
+		}
 	}
 
 	/*** Save Map ***/

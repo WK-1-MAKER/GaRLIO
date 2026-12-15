@@ -27,12 +27,18 @@ cov :
 
 smoke_adaptive:
     local_plane_k: 20
-    e_low: 0.02                 # meters; tune with normal-scene data
-    e_high: 0.10                # meters; tune with normal and smoke data
+    e_low: 0.041                 # meters; tune with normal-scene data
+    e_high: 0.205                # meters; tune with normal and smoke data
     max_lidar_cov: 0.05
-    map_e_threshold: 0.05       # meters; independent from filter weighting
+    map_e_threshold: 0.15       # meters; independent from filter weighting
 
-    
+statistics:
+    enabled: true
+    output_dir: "/home/SENSETIME/wenkai/RLIO/src/GaRLIO-main/error"  # empty uses <traj_save_path>/statistics
+    bin_width: 0.001       # m for LiDAR, m/s for radar
+    histogram_max: 0.5     # same numeric limit in each metric's unit
+    flush_every_frames: 50
+
 preprocess:
     lidar_type: 0           
     radar_type : 0
